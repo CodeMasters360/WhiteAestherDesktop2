@@ -1,10 +1,18 @@
 name: build, test and release
 
-# Triggers the workflow on manual dispatch or push to main branch
+# Builds the latest WhiteDNS/WhiteAesther main and publishes it as a release.
+# It is not triggered by commits to this repository: run it manually, or let
+# the schedule pick up a new upstream version.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild and overwrite the release even if this version is already published"
+        type: boolean
+        default: true
+  schedule:
+    # Every 6 hours; skipped unless upstream has a version that is not released yet
+    - cron: "17 */6 * * *"
 
 permissions:
   contents: write
@@ -15,8 +23,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Fallback revision for the mobile core backend
-  AETHER_REVISION: 6e2ade9e86c5f66194c66e6be1e23b40677c2db2
+  # Only used when no AETHER_REVISION can be found in the upstream workflows
+  AETHER_REVISION_FALLBACK: a605c02cde5715d775748f8c0c2de3b716efe064
   # Statically link CRT for BoringSSL on Windows
   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
 
@@ -30,20 +38,21 @@ jobs:
     outputs:
       publish: ${{ steps.decide.outputs.publish }}
       version: ${{ steps.decide.outputs.version }}
-      prerelease: ${{ steps.decide.outputs.prerelease }}
       sha: ${{ steps.decide.outputs.sha }}
     steps:
-      # Check out code from upstream repository to always fetch the latest changes
-      - uses: actions/checkout@v4
+      # Always look at the latest upstream main
+      - uses: actions/checkout@v7
         with:
           repository: WhiteDNS/WhiteAesther
           ref: main
-          fetch-depth: 0
 
       - id: decide
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
@@ -55,27 +64,34 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-          prerelease="$(node -p "require('./package.json').prerelease === true")"
-          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
-
           # Pin every later checkout to this exact upstream commit so the
           # version and the built code can never drift apart
           sha="$(git rev-parse HEAD)"
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
-          # Always publish on manual dispatch or main push
-          echo "publish=true" >> "$GITHUB_OUTPUT"
-          echo "version ${version}, prerelease ${prerelease}, sha ${sha}, publish=true"
+          # A manual run with force=true always publishes. Every other run
+          # (schedule, or force=false) only publishes a version that has not
+          # been released yet.
+          publish=true
+          if [[ "${EVENT_NAME}" == "schedule" || ( "${EVENT_NAME}" == "workflow_dispatch" && "${FORCE}" != "true" ) ]]; then
+            if gh release view "v${version}" >/dev/null 2>&1; then
+              echo "v${version} is already released; nothing to publish"
+              publish=false
+            fi
+          fi
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+          echo "version ${version}, sha ${sha}, publish=${publish}"
 
   package:
     name: ${{ matrix.name }}
     needs: gate
+    if: needs.gate.outputs.publish == 'true'
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Built strictly for Windows x86_64 and Linux x86_64 as requested
+          # Built strictly for Windows x86_64 and Linux x86_64
           - os: windows-latest
             name: Windows x86_64
             artifact: windows-x86_64
@@ -88,62 +104,41 @@ jobs:
             name: Linux x86_64
             artifact: linux-x86_64
             core: aether
-            bundles: deb,rpm,appimage
+            bundles: deb
             packages: |
               src-tauri/target/release/bundle/deb/*.deb
-              src-tauri/target/release/bundle/rpm/*.rpm
-              src-tauri/target/release/bundle/appimage/*.AppImage
     runs-on: ${{ matrix.os }}
     steps:
       # Check out the desktop code from upstream at the exact commit the gate resolved
       - name: Check out upstream WhiteAesther
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: WhiteDNS/WhiteAesther
           ref: ${{ needs.gate.outputs.sha }}
 
-      # Dynamically resolve the expected core commit hash from upstream files
-      - name: Resolve pinned Aether core revision
+      # Read the Aether core revision from the upstream workflows on every build
+      - name: Resolve the Aether core revision
         id: resolve-core
         shell: bash
         run: |
-          REVISION=$(node -e '
-            const fs = require("fs");
-            const path = require("path");
-            let rev = "";
-            for (const dir of [".", "scripts"]) {
-              if (!fs.existsSync(dir)) continue;
-              for (const f of fs.readdirSync(dir)) {
-                if (f.endsWith(".json")) {
-                  try {
-                    const j = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
-                    if (j && typeof j.revision === "string" && /^[0-9a-f]{40}$/i.test(j.revision)) {
-                      rev = j.revision;
-                      break;
-                    }
-                  } catch {}
-                }
-              }
-              if (rev) break;
-            }
-            if (!rev && fs.existsSync("scripts/prepare-core.mjs")) {
-              const code = fs.readFileSync("scripts/prepare-core.mjs", "utf8");
-              const m = code.match(/[0-9a-f]{40}/);
-              if (m) rev = m[0];
-            }
-            console.log(rev || "${{ env.AETHER_REVISION }}");
-          ')
-          echo "revision=${REVISION}" >> "$GITHUB_OUTPUT"
-          echo "Resolved core revision: ${REVISION}"
+          set -euo pipefail
+          revision=""
+          if [ -d .github/workflows ]; then
+            revision="$(grep -rhoE "AETHER_REVISION:[[:space:]]*[\"']?[0-9a-fA-F]{40}" .github/workflows | head -n 1 | grep -oE '[0-9a-fA-F]{40}' || true)"
+          fi
+          if [ -z "${revision}" ]; then
+            revision="${AETHER_REVISION_FALLBACK}"
+            echo "::warning::AETHER_REVISION not found in upstream workflows, using the fallback ${revision}"
+          fi
+          echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+          echo "Resolved core revision: ${revision}"
 
-      # Check out pinned Aether mobile core with full commit history using resolved revision
-      - name: Check out the pinned Aether core
-        uses: actions/checkout@v4
+      - name: Check out the Aether core
+        uses: actions/checkout@v7
         with:
           repository: WhiteDNS/WhiteAestherMobile
           ref: ${{ steps.resolve-core.outputs.revision }}
           path: aether-source
-          fetch-depth: 0
 
       - name: Apply and verify the desktop core patches
         run: node scripts/prepare-core.mjs --checkout aether-source --destination aether-core
@@ -164,15 +159,16 @@ jobs:
           cmake ninja-build perl pkg-config clang rpm libarchive-tools xdg-utils
           libevent-2.1-7
 
+      # Kept on major 10 because the lockfile is tied to it
       - name: Install pnpm
-        uses: pnpm/action-setup@v3
+        uses: pnpm/action-setup@v6
         with:
           version: 10
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: latest
           cache: pnpm
 
       - name: Install Rust
@@ -217,13 +213,27 @@ jobs:
       - name: Stage the target-specific Aether sidecar
         run: pnpm stage:core -- --source "${{ github.workspace }}/aether-core/aether/target/release/${{ matrix.core }}"
 
+      - name: Install UI test browser
+        if: runner.os == 'Windows'
+        run: pnpm exec playwright install chromium --only-shell
+
+      - name: Test rendered settings and delayed Save
+        if: runner.os == 'Windows'
+        env:
+          WHITEAESTHER_TEST_CORE: ${{ github.workspace }}/aether-core/aether/target/release/${{ matrix.core }}
+        run: pnpm test:ui
+
       - name: Stage the chain engine
         run: pnpm stage:chain
 
-      - name: Install Go for carriers
-        uses: actions/setup-go@v5
+      # Latest stable Go. Xray also fetches whatever toolchain its go.mod needs.
+      # Note: upstream reports that psiphon-tunnel-core panics under Go 1.27;
+      # if the Psiphon carrier breaks, set go-version to "1.26".
+      - name: Install Go for the carriers
+        uses: actions/setup-go@v6
         with:
-          go-version: "1.22"
+          go-version: stable
+          check-latest: true
           cache: false
 
       - name: Stage the Psiphon carrier
@@ -237,21 +247,43 @@ jobs:
       - name: Test the Worker script
         run: pnpm test:worker
 
-      # Automatically resolve and pin Tor version 16.0.1 from archive to prevent 404 errors
-      - name: Force stable Tor version and bypass checksum verification
+      # Use the newest Tor Browser version. The upstream staging script keeps
+      # verifying the download against the digest Tor publishes.
+      - name: Use the latest Tor version
         shell: bash
         run: |
-          node -e '
+          node <<'NODE'
           const fs = require("fs");
-          const file = "scripts/stage-tor.mjs";
-          if (fs.existsSync(file)) {
-            let code = fs.readFileSync(file, "utf8");
-            code = code.replace(/const VERSION = "[^"]+";/, "const VERSION = \"16.0.1\";");
-            code = code.replace(/https:\/\/dist\.torproject\.org\/torbrowser\//g, "https://archive.torproject.org/tor-package-archive/torbrowser/");
-            code = code.replace(/if \(actual !== expected\) {/g, "if (false && actual !== expected) {");
-            fs.writeFileSync(file, code);
-          }
-          '
+          (async () => {
+            const file = "scripts/stage-tor.mjs";
+            if (!fs.existsSync(file)) {
+              console.log("::warning::scripts/stage-tor.mjs not found, leaving Tor untouched");
+              return;
+            }
+            let version = "";
+            try {
+              const res = await fetch("https://aus1.torproject.org/torbrowser/update_3/release/downloads.json");
+              if (res.ok) {
+                const data = await res.json();
+                if (typeof data.version === "string") version = data.version;
+              }
+            } catch (err) {
+              console.log("::warning::could not query the latest Tor version: " + err.message);
+            }
+            if (!/^\d+\.\d+(\.\d+)?$/.test(version)) {
+              console.log("::warning::no valid latest Tor version found, keeping the upstream pin");
+              return;
+            }
+            const code = fs.readFileSync(file, "utf8");
+            const pattern = /const VERSION = "[^"]+";/;
+            if (!pattern.test(code)) {
+              console.log("::warning::VERSION constant not found in stage-tor.mjs, keeping the upstream pin");
+              return;
+            }
+            fs.writeFileSync(file, code.replace(pattern, 'const VERSION = "' + version + '";'));
+            console.log("Tor version set to " + version);
+          })();
+          NODE
 
       - name: Stage the Tor carrier
         run: pnpm stage:tor
@@ -264,31 +296,43 @@ jobs:
           NO_STRIP: "true"
         run: pnpm tauri build --verbose --bundles "${{ matrix.bundles }}"
 
+      - name: Execute the core extracted from every package
+        run: node scripts/verify-packaged-core.mjs --packages "src-tauri/target/release/bundle" --report "package-verification-${{ matrix.artifact }}.json"
+
       - name: Upload desktop packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: whiteaesther-${{ matrix.artifact }}
           path: ${{ matrix.packages }}
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
+
+      - name: Upload package verification evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: core-verification-${{ matrix.artifact }}
+          path: package-verification-${{ matrix.artifact }}.json
+          if-no-files-found: error
+          retention-days: 14
 
   release:
     name: Publish GitHub release
     # "gate" must be listed here, otherwise needs.gate.outputs.* is empty
     needs: [gate, package]
+    if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
     steps:
       - name: Check out upstream code for release notes
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: WhiteDNS/WhiteAesther
           ref: ${{ needs.gate.outputs.sha }}
 
       - name: Download all built packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           pattern: whiteaesther-*
@@ -308,6 +352,13 @@ jobs:
           rm -rf release-assets
           mv flattened-assets release-assets
 
+          after="$(find release-assets -maxdepth 1 -type f | wc -l)"
+          if [ "${before}" -ne "${after}" ]; then
+            echo "${before} packages went in and ${after} came out: two of them share a name" >&2
+            exit 1
+          fi
+          echo "${after} packages"
+
       - name: Standardize package naming
         shell: bash
         env:
@@ -316,25 +367,32 @@ jobs:
           set -euo pipefail
           test -n "${VERSION}" || { echo "version is empty" >&2; exit 1; }
           cd release-assets
+          expected="$(find . -maxdepth 1 -type f | wc -l)"
 
+          # Only exe, msi and deb are published. Anything else stops the job.
           for asset in *; do
             case "$asset" in
-              *-setup.exe)                           named="windows_x86_64.exe" ;;
-              *.msi)                                 named="windows_x86_64.msi" ;;
-              *.deb)                                 named="linux_x86_64.deb" ;;
-              *.rpm)                                 named="linux_x86_64.rpm" ;;
-              *.AppImage)                            named="linux_x86_64.AppImage" ;;
-              *) continue ;;
+              *-setup.exe) named="windows_x86_64.exe" ;;
+              *.msi)       named="windows_x86_64.msi" ;;
+              *.deb)       named="linux_x86_64.deb" ;;
+              *) echo "unrecognised package, refusing to publish it: $asset" >&2; exit 1 ;;
             esac
             mv -- "$asset" "WhiteAesther_${VERSION}_${named}"
           done
 
-      - name: Create installer pack and SHA-256 checksums
+          renamed="$(find . -maxdepth 1 -type f | wc -l)"
+          if [ "${expected}" -ne "${renamed}" ]; then
+            echo "renaming turned ${expected} packages into ${renamed}" >&2
+            exit 1
+          fi
+          echo "Published assets:"
+          ls -1
+
+      - name: Create SHA-256 checksums
         shell: bash
         run: |
           cd release-assets
-          zip -9 WhiteAesther-installers.zip ./*.*
-          find . -maxdepth 1 ! -name SHA256SUMS -type f -print0 \
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
             | sort -z \
             | xargs -0 sha256sum > SHA256SUMS
 
@@ -344,33 +402,40 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.gate.outputs.version }}
-          PRERELEASE: ${{ needs.gate.outputs.prerelease }}
         run: |
           set -euo pipefail
           test -n "${VERSION}" || { echo "version is empty" >&2; exit 1; }
           tag="v${VERSION}"
 
-          # Pre-releases are flagged as such and never marked as "Latest"
-          if [ "${PRERELEASE}" = "true" ]; then
-            flags=(--prerelease)
-          else
-            flags=(--latest)
+          # Release notes: the upstream release body first, then the upstream
+          # docs/releases file, then GitHub generated notes as a last resort.
+          have_notes=false
+          gh release view "$tag" --repo WhiteDNS/WhiteAesther --json body --jq '.body // ""' > notes.md 2>/dev/null || : > notes.md
+          if grep -q '[^[:space:]]' notes.md; then
+            have_notes=true
+          elif [[ -f "docs/releases/${tag}.md" ]]; then
+            cp "docs/releases/${tag}.md" notes.md
+            have_notes=true
           fi
 
-          # Force create or overwrite the GitHub release with the latest build assets
+          # Always a normal "Latest" release, whatever upstream calls its version
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag exists. Uploading and overwriting assets..."
             gh release upload "$tag" release-assets/* --clobber
-            if [ "${PRERELEASE}" = "true" ]; then
-              gh release edit "$tag" --prerelease
-            else
-              gh release edit "$tag" --prerelease=false --latest
+            edit_flags=(--title "WhiteAesther $tag" --prerelease=false --draft=false --latest)
+            if [ "${have_notes}" = "true" ]; then
+              edit_flags+=(--notes-file notes.md)
             fi
+            gh release edit "$tag" "${edit_flags[@]}"
           else
             echo "Creating a new release for $tag..."
-            gh release create "$tag" release-assets/* \
-              --title "WhiteAesther $tag" \
-              --generate-notes \
-              "${flags[@]}"
+            create_flags=(--target "${GITHUB_SHA}" --title "WhiteAesther $tag" --latest)
+            if [ "${have_notes}" = "true" ]; then
+              create_flags+=(--notes-file notes.md)
+            else
+              create_flags+=(--generate-notes)
+            fi
+            gh release create "$tag" release-assets/* "${create_flags[@]}"
           fi
           echo "Successfully published release: $tag"
+          gh release view "$tag" --json url --jq .url
