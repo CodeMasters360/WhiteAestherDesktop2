@@ -232,7 +232,7 @@ jobs:
       - name: Install Go for the carriers
         uses: actions/setup-go@v6
         with:
-          go-version: stable
+          go-version: "1.26"
           check-latest: true
           cache: false
 
